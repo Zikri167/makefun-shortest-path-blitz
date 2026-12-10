@@ -1,378 +1,423 @@
-import gc
 import os
-from bisect import insort
-
+import gc
+from _heapq import heappush, heappop
 try:
-    from _heapq import heappush, heappop, heapify
+    from _json import make_scanner
 except ImportError:
-    from heapq import heappush, heappop, heapify
+    make_scanner = None
 
-INF = 1 << 62
-_TBL = bytes.maketrans(b" \n\t", b",,,")
+gc.disable()
 
-
-def _raise_float(x):
-    raise ValueError(x)
+SH = 15
+MASK = 32767
+INF = 1 << 70
+TBL = bytes.maketrans(b" \n", b",,")
+_SCANNER = None
 
 
 class _Ctx:
     object_hook = None
     object_pairs_hook = None
-    parse_float = _raise_float
+    parse_float = float
     parse_int = int
-    parse_constant = _raise_float
+    parse_constant = float
     strict = True
     memo = {}
 
+def parse_nums(data):
+    global _SCANNER
+    if len(data) < 20000:
+        return list(map(int, data.split()))
+    text = (b"[" + data.rstrip().translate(TBL) + b"]").decode("latin1")
+    if make_scanner is not None:
+        if _SCANNER is None:
+            _SCANNER = make_scanner(_Ctx())
+        return _SCANNER(text, 0)[0]
+    import json
 
-def _parse(data):
-    if len(data) >= 8192:
-        try:
-            import _json
+    return json.loads(text)
 
-            ctx = _Ctx()
-            ctx.memo = {}
-            scan = _json.make_scanner(ctx)
-            s = "[" + data.translate(_TBL).strip(b",").decode("ascii") + "]"
-            obj, end = scan(s, 0)
-            if end == len(s):
-                return obj
-        except Exception:
-            pass
-    return list(map(int, data.split()))
+def run_heap_fresh(adj, dist, src, mark, rem):
+    mask, sh = MASK, SH
+    push, pop = heappush, heappop
+    dist[src] = 0
+    h = [src]
+    while h:
+        k = pop(h)
+        u = k & mask
+        d = k >> sh
+        if d != dist[u]:
+            continue
+        if mark[u]:
+            rem -= 1
+            if rem == 0:
+                return
+        for e in adj[u]:
+            nk = k + e
+            v = nk & mask
+            nd = nk >> sh
+            if nd < dist[v]:
+                dist[v] = nd
+                push(h, nk)
 
-
-def solve(data):
-    gc.disable()
-    a = _parse(data)
-    n = a[0]
-    m = a[1]
-    q = a[2]
-    ans = [-1] * q
-    if q == 0:
-        return b""
-    base = 3 + 3 * m
-    groups = {}
-    gget = groups.get
-    distinct = 0
-    i = 0
-    for s, t in zip(a[base::2], a[base + 1::2]):
-        if s == t:
-            ans[i] = 0
-        else:
-            g = gget(s)
-            if g is None:
-                groups[s] = {t: i}
-                distinct += 1
-            else:
-                lst = g.get(t)
-                if lst is None:
-                    g[t] = i
-                    distinct += 1
-                else:
-                    try:
-                        lst.append(i)
-                    except AttributeError:
-                        g[t] = [lst, i]
-        i += 1
-    if not groups or m == 0:
-        return ("\n".join([str(x) for x in ans]) + "\n").encode("ascii")
-
-    us = a[3:base:3]
-    vs = a[4:base:3]
-    ws = a[5:base:3]
-    maxw = max(ws)
-    adj = [[] for _ in range(n)]
-    for u, v, w in zip(us, vs, ws):
-        adj[u].append((v, w))
-    maxdeg = max(map(len, adj))
-
-    dist = [INF] * n
-    nsources = len(groups)
-    many_targets = distinct > 16 * nsources
-    use_bucket = maxw <= 64 and many_targets and maxdeg > 3
-    use_tuple = not many_targets or maxdeg <= 3 or n > 32767
-    fresh = nsources * n <= 300000
-    if use_bucket:
-        bsize = 1
-        while bsize <= maxw:
-            bsize <<= 1
-        bmask = bsize - 1
-
-    def search_ti_fresh(s, targets):
-        dist = [INF] * n
-        dist[s] = 0
-        heap = [s]
-        rem = len(targets)
-        push = heappush
-        pop = heappop
-        adjl = adj
-        tdisc = targets.discard
-        while heap:
-            key = pop(heap)
-            d = key >> 15
-            u = key & 32767
-            if d != dist[u]:
-                continue
-            if u in targets:
-                tdisc(u)
-                rem -= 1
-                if rem == 0:
-                    break
-            for v, w in adjl[u]:
-                nd = d + w
-                if nd < dist[v]:
-                    dist[v] = nd
-                    push(heap, (nd << 15) | v)
-        return dist, None
-
-    def search_ti_touched(s, targets):
-        touched = [s]
-        dist[s] = 0
-        heap = [s]
-        rem = len(targets)
-        push = heappush
-        pop = heappop
-        adjl = adj
-        tdisc = targets.discard
-        while heap:
-            key = pop(heap)
-            d = key >> 15
-            u = key & 32767
-            if d != dist[u]:
-                continue
-            if u in targets:
-                tdisc(u)
-                rem -= 1
-                if rem == 0:
-                    break
-            for v, w in adjl[u]:
-                nd = d + w
-                dv = dist[v]
-                if nd < dv:
-                    if dv == INF:
-                        touched.append(v)
-                    dist[v] = nd
-                    push(heap, (nd << 15) | v)
-        return dist, touched
-
-    def search_tt_fresh(s, targets):
-        dist = [INF] * n
-        dist[s] = 0
-        heap = [(0, s)]
-        rem = len(targets)
-        push = heappush
-        pop = heappop
-        adjl = adj
-        ins = insort
-        hpop = heap.pop
-        tdisc = targets.discard
-        while heap:
-            d, u = hpop(0)
-            if d != dist[u]:
-                continue
-            if u in targets:
-                tdisc(u)
-                rem -= 1
-                if rem == 0:
-                    return dist, None
-            for v, w in adjl[u]:
-                nd = d + w
-                if nd < dist[v]:
-                    dist[v] = nd
-                    ins(heap, (nd, v))
-            if len(heap) > 128:
-                break
-        else:
-            return dist, None
-        heapify(heap)
-        while heap:
-            d, u = pop(heap)
-            if d != dist[u]:
-                continue
-            if u in targets:
-                tdisc(u)
-                rem -= 1
-                if rem == 0:
-                    break
-            for v, w in adjl[u]:
-                nd = d + w
-                if nd < dist[v]:
-                    dist[v] = nd
-                    push(heap, (nd, v))
-        return dist, None
-
-    def search_tt_touched(s, targets):
-        touched = [s]
-        dist[s] = 0
-        heap = [(0, s)]
-        rem = len(targets)
-        push = heappush
-        pop = heappop
-        adjl = adj
-        ins = insort
-        hpop = heap.pop
-        tdisc = targets.discard
-        while heap:
-            d, u = hpop(0)
-            if d != dist[u]:
-                continue
-            if u in targets:
-                tdisc(u)
-                rem -= 1
-                if rem == 0:
-                    return dist, touched
-            for v, w in adjl[u]:
-                nd = d + w
-                dv = dist[v]
-                if nd < dv:
-                    if dv == INF:
-                        touched.append(v)
-                    dist[v] = nd
-                    ins(heap, (nd, v))
-            if len(heap) > 128:
-                break
-        else:
-            return dist, touched
-        heapify(heap)
-        while heap:
-            d, u = pop(heap)
-            if d != dist[u]:
-                continue
-            if u in targets:
-                tdisc(u)
-                rem -= 1
-                if rem == 0:
-                    break
-            for v, w in adjl[u]:
-                nd = d + w
-                dv = dist[v]
-                if nd < dv:
-                    if dv == INF:
-                        touched.append(v)
-                    dist[v] = nd
-                    push(heap, (nd, v))
-        return dist, touched
-
-    def search_bucket_fresh(s, targets):
-        dist = [INF] * n
-        dist[s] = 0
-        buckets = [[] for _ in range(bsize)]
-        bd = [-1] * bsize
-        buckets[0].append(s)
-        bd[0] = 0
-        bheap = [0]
-        rem = len(targets)
-        push = heappush
-        pop = heappop
-        adjl = adj
-        bm = bmask
-        bapp = [b.append for b in buckets]
-        tdisc = targets.discard
-        while bheap:
-            d = pop(bheap)
-            b = buckets[d & bm]
-            bpop = b.pop
+def run_dial(adj, dist, tappend, src, mark, rem, buckets, apps, bmask):
+    mask, sh = MASK, SH
+    inf = INF
+    dist[src] = 0
+    if tappend is not None:
+        tappend(src)
+    apps[0](src)
+    queued = 1
+    cur = 0
+    while queued:
+        b = buckets[cur & bmask]
+        if b:
+            pop = b.pop
             while b:
-                u = bpop()
-                if dist[u] != d:
+                u = pop()
+                queued -= 1
+                if dist[u] != cur:
                     continue
-                if u in targets:
-                    tdisc(u)
+                if mark[u]:
                     rem -= 1
                     if rem == 0:
-                        return dist, None
-                for v, w in adjl[u]:
-                    nd = d + w
-                    if nd < dist[v]:
-                        dist[v] = nd
-                        j = nd & bm
-                        if bd[j] != nd:
-                            bd[j] = nd
-                            push(bheap, nd)
-                        bapp[j](v)
-        return dist, None
-
-    def search_bucket_touched(s, targets):
-        touched = [s]
-        dist[s] = 0
-        buckets = [[] for _ in range(bsize)]
-        bd = [-1] * bsize
-        buckets[0].append(s)
-        bd[0] = 0
-        bheap = [0]
-        rem = len(targets)
-        push = heappush
-        pop = heappop
-        adjl = adj
-        bm = bmask
-        bapp = [b.append for b in buckets]
-        tdisc = targets.discard
-        while bheap:
-            d = pop(bheap)
-            b = buckets[d & bm]
-            bpop = b.pop
-            while b:
-                u = bpop()
-                if dist[u] != d:
-                    continue
-                if u in targets:
-                    tdisc(u)
-                    rem -= 1
-                    if rem == 0:
-                        return dist, touched
-                for v, w in adjl[u]:
-                    nd = d + w
+                        return
+                for e in adj[u]:
+                    v = e & mask
+                    nd = cur + (e >> sh)
                     dv = dist[v]
                     if nd < dv:
-                        if dv == INF:
-                            touched.append(v)
                         dist[v] = nd
-                        j = nd & bm
-                        if bd[j] != nd:
-                            bd[j] = nd
-                            push(bheap, nd)
-                        bapp[j](v)
-        return dist, touched
+                        apps[nd & bmask](v)
+                        queued += 1
+                        if dv == inf and tappend is not None:
+                            tappend(v)
+        cur += 1
 
-    if use_bucket:
-        search = search_bucket_fresh if fresh else search_bucket_touched
-    elif use_tuple:
-        search = search_tt_fresh if fresh else search_tt_touched
-    else:
-        search = search_ti_fresh if fresh else search_ti_touched
+def run_bidir(adj, radj, dist_f, dist_b, touch_f, touch_b, s, t, budget):
+    if s == t:
+        return 0
+    mask, sh = MASK, SH
+    inf = INF
+    push, pop = heappush, heappop
+    dist_f[s] = 0
+    touch_f.append(s)
+    dist_b[t] = 0
+    touch_b.append(t)
+    hf = [s]
+    hb = [t]
+    mu = inf
+    pops = 0
 
-    for s, g in groups.items():
-        if not adj[s]:
-            continue
-        dist, touched = search(s, set(g))
-        for t, lst in g.items():
-            d = dist[t]
-            if d != INF:
-                if type(lst) is int:
-                    ans[lst] = d
-                else:
-                    for i in lst:
-                        ans[i] = d
-        if touched is not None:
-            for v in touched:
-                dist[v] = INF
-    return ("\n".join([str(x) for x in ans]) + "\n").encode("ascii")
+    def expand(h, adjx, distx, disty, touchx):
+        nonlocal mu
+        k = pop(h)
+        u = k & mask
+        d = k >> sh
+        dy = disty[u]
+        if dy != inf and d + dy < mu:
+            mu = d + dy
+        for e in adjx[u]:
+            nk = k + e
+            v = nk & mask
+            nd = nk >> sh
+            dv = distx[v]
+            if nd < dv:
+                if dv == inf:
+                    touchx.append(v)
+                distx[v] = nd
+                push(h, nk)
+                dy = disty[v]
+                if dy != inf and nd + dy < mu:
+                    mu = nd + dy
 
+    while hf and hb:
+        while hf and (hf[0] >> sh) != dist_f[hf[0] & mask]:
+            pop(hf)
+        while hb and (hb[0] >> sh) != dist_b[hb[0] & mask]:
+            pop(hb)
+        if not hf or not hb:
+            break
+        if (hf[0] >> sh) + (hb[0] >> sh) >= mu:
+            break
+        pops += 1
+        if pops > budget:
+            return -2
+        if hf[0] <= hb[0]:
+            expand(hf, adj, dist_f, dist_b, touch_f)
+        else:
+            expand(hb, radj, dist_b, dist_f, touch_b)
+    return mu if mu != inf else -1
 
 def main():
-    names = os.listdir("/input")
-    name = names[0]
-    for cand in names:
-        if cand.endswith(".in"):
-            name = cand
-            break
-    with open("/input/" + name, "rb") as f:
-        data = f.read()
-    out = solve(data)
-    stem = name[:-3] if name.endswith(".in") else name
-    with open("/output/" + stem + ".out", "wb") as f:
-        f.write(out)
+    sh = SH
+    mask = MASK
+    name = os.listdir("/input")[0]
+    with open("/input/" + name, "rb") as fh:
+        data = fh.read()
+    nums = parse_nums(data)
+    n = nums[0]
+    m = nums[1]
+    e_end = 3 + 3 * m
+
+    qp = [(s << sh) | t for s, t in zip(nums[e_end::2], nums[e_end + 1::2])]
+    pair_ans = {}
+    if m == 0:
+        for p in dict.fromkeys(qp):
+            pair_ans[p] = "0" if (p >> sh) == (p & mask) else "-1"
+        write_out(name, qp, pair_ans)
+        return
+
+    groups = {}
+    gget = groups.get
+    for p in dict.fromkeys(qp):
+        s = p >> sh
+        lst = gget(s)
+        if lst is None:
+            groups[s] = [p & mask]
+        else:
+            lst.append(p & mask)
+    nsrc = len(groups)
+    fresh = nsrc <= 8
+
+    us = nums[3:e_end:3]
+    vs = nums[4:e_end:3]
+    ws = nums[5:e_end:3]
+    cmax = max(ws)
+    dial_mode = cmax <= 256
+    adj = [[] for _ in range(n)]
+    elim = None
+    head_of = None
+    pref = None
+    buckets = None
+    apps = None
+    bmask = 0
+    if dial_mode:
+        for u, v, w in zip(us, vs, ws):
+            adj[u].append((w << sh) | v)
+        size = 128
+        while size <= cmax:
+            size <<= 1
+        bmask = size - 1
+        buckets = [[] for _ in range(size)]
+        apps = [b.append for b in buckets]
+    elif nsrc >= 50:
+        for u, v, w in zip(us, vs, ws):
+            adj[u].append((w << sh) + v - u)
+    else:
+        indeg = [0] * n
+        for v in vs:
+            indeg[v] += 1
+        srcmark = bytearray(n)
+        for s in groups:
+            srcmark[s] = 1
+        flags = bytearray(n)
+        n_elim = 0
+        for x in range(n):
+            if indeg[x] == 1 and not srcmark[x]:
+                flags[x] = 1
+                n_elim += 1
+        if n_elim >= 1000 and n_elim * 2 >= n and nsrc <= 8:
+            elim = flags
+            head_of = [-1] * n
+            pref = [0] * n
+            eadj = [[] for _ in range(n)]
+            starts = []
+            for u, v, w in zip(us, vs, ws):
+                if flags[u]:
+                    eadj[u].append((v, w))
+                elif flags[v]:
+                    starts.append((u, v, w))
+                else:
+                    adj[u].append((w << sh) + v - u)
+            for u, v, w in starts:
+                stack = [(v, w)]
+                while stack:
+                    cur, cum = stack.pop()
+                    head_of[cur] = u
+                    pref[cur] = cum
+                    for nv, nw in eadj[cur]:
+                        if flags[nv]:
+                            stack.append((nv, cum + nw))
+                        else:
+                            adj[u].append(((cum + nw) << sh) + nv - u)
+        else:
+            for u, v, w in zip(us, vs, ws):
+                adj[u].append((w << sh) + v - u)
+
+    if nsrc < 50:
+        for u in [x for x, lst in enumerate(adj) if len(lst) > 64]:
+            lst = adj[u]
+            best = {}
+            if dial_mode:
+                for e in lst:
+                    v = e & mask
+                    old = best.get(v)
+                    if old is None or e < old:
+                        best[v] = e
+            else:
+                for e in lst:
+                    v = (e + u) & mask
+                    old = best.get(v)
+                    if old is None or e < old:
+                        best[v] = e
+            adj[u] = list(best.values())
+
+    radj = None
+    dist_b = None
+    dist = [INF] * n
+    epoch = [0] * n
+    ep = 0
+    push, pop = heappush, heappop
+    mark = bytearray(n)
+    touched = []
+
+    for s, targets in groups.items():
+        base_p = s << sh
+        if (
+            not dial_mode
+            and elim is None
+            and nsrc <= 8
+            and len(targets) <= 8
+            and n >= 500
+        ):
+            if radj is None:
+                radj = [[] for _ in range(n)]
+                for u, v, w in zip(us, vs, ws):
+                    radj[v].append((w << sh) + u - v)
+                for u in [x for x, lst in enumerate(radj) if len(lst) > 64]:
+                    lst = radj[u]
+                    best = {}
+                    for e in lst:
+                        v = (e + u) & mask
+                        old = best.get(v)
+                        if old is None or e < old:
+                            best[v] = e
+                    radj[u] = list(best.values())
+                dist_b = [INF] * n
+            touch_b = []
+            aborted = False
+            for t in targets:
+                r = run_bidir(adj, radj, dist, dist_b, touched, touch_b, s, t, n + 64)
+                for v in touched:
+                    dist[v] = INF
+                touched.clear()
+                for v in touch_b:
+                    dist_b[v] = INF
+                touch_b.clear()
+                if r == -2:
+                    aborted = True
+                    break
+                pair_ans[base_p | t] = str(r) if r >= 0 else "-1"
+            if not aborted:
+                continue
+        for t in targets:
+            mark[t] = 1
+        rem = len(targets)
+        if mark[s]:
+            rem -= 1
+            mark[s] = 0
+        if fresh:
+            dist = [INF] * n
+        else:
+            touched.append(s)
+        dist[s] = 0
+        if elim is not None:
+            eff = []
+            for t in targets:
+                if elim[t]:
+                    h = head_of[t]
+                    if h >= 0 and not mark[h]:
+                        mark[h] = 1
+                        eff.append(h)
+                else:
+                    eff.append(t)
+            rem = len(eff)
+            if mark[s]:
+                rem -= 1
+                mark[s] = 0
+            if rem > 0:
+                run_heap_fresh(adj, dist, s, mark, rem)
+            for t in targets:
+                if t == s:
+                    pair_ans[base_p | t] = "0"
+                elif elim[t]:
+                    h = head_of[t]
+                    if h < 0 or dist[h] == INF:
+                        pair_ans[base_p | t] = "-1"
+                    else:
+                        pair_ans[base_p | t] = str(dist[h] + pref[t])
+                else:
+                    pair_ans[base_p | t] = str(dist[t]) if dist[t] != INF else "-1"
+                mark[t] = 0
+            for h in eff:
+                mark[h] = 0
+        elif dial_mode:
+            if rem > 0:
+                run_dial(
+                    adj,
+                    dist,
+                    None if fresh else touched.append,
+                    s,
+                    mark,
+                    rem,
+                    buckets,
+                    apps,
+                    bmask,
+                )
+                for b in buckets:
+                    if b:
+                        b.clear()
+            for t in targets:
+                pair_ans[base_p | t] = str(dist[t]) if dist[t] != INF else "-1"
+                mark[t] = 0
+        elif fresh:
+            if rem > 0:
+                run_heap_fresh(adj, dist, s, mark, rem)
+            for t in targets:
+                pair_ans[base_p | t] = str(dist[t]) if dist[t] != INF else "-1"
+                mark[t] = 0
+        else:
+            ep += 1
+            epoch[s] = ep
+            if rem > 0:
+                h = [s]
+                while h:
+                    k = pop(h)
+                    u = k & mask
+                    d = k >> sh
+                    if d != dist[u]:
+                        continue
+                    if mark[u]:
+                        rem -= 1
+                        if rem == 0:
+                            break
+                    for e in adj[u]:
+                        nk = k + e
+                        v = nk & mask
+                        nd = nk >> sh
+                        if epoch[v] != ep:
+                            epoch[v] = ep
+                            dist[v] = nd
+                            push(h, nk)
+                        elif nd < dist[v]:
+                            dist[v] = nd
+                            push(h, nk)
+            for t in targets:
+                pair_ans[base_p | t] = str(dist[t]) if epoch[t] == ep else "-1"
+                mark[t] = 0
+        if not fresh:
+            for v in touched:
+                dist[v] = INF
+            touched.clear()
+
+    write_out(name, qp, pair_ans)
+
+def write_out(name, qp, pair_ans):
+    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
+    with open("/output/" + out_name, "w") as fh:
+        fh.write("\n".join(map(pair_ans.__getitem__, qp)))
+        fh.write("\n")
 
 
 if __name__ == "__main__":

@@ -1,424 +1,522 @@
-import os
-import gc
-from _heapq import heappush, heappop
-try:
-    from _json import make_scanner
-except ImportError:
-    make_scanner = None
-
+import sys, os, gc
 gc.disable()
+from _heapq import heappush, heappop
 
-SH = 15
-MASK = 32767
-INF = 1 << 70
-TBL = bytes.maketrans(b" \n", b",,")
-_SCANNER = None
+INF = 1 << 62
+_TAB = bytes.maketrans(b' \t\r\n\x0b\x0c', b',,,,,,')
 
-
-class _Ctx:
-    object_hook = None
-    object_pairs_hook = None
-    parse_float = float
-    parse_int = int
-    parse_constant = float
-    strict = True
-    memo = {}
-
-def parse_nums(data):
-    global _SCANNER
-    if len(data) < 20000:
+def parse(data):
+    if len(data) < 8192:
         return list(map(int, data.split()))
-    text = (b"[" + data.rstrip().translate(TBL) + b"]").decode("latin1")
-    if make_scanner is not None:
-        if _SCANNER is None:
-            _SCANNER = make_scanner(_Ctx())
-        return _SCANNER(text, 0)[0]
-    import json
-
-    return json.loads(text)
-
-def run_heap_fresh(adj, dist, src, mark, rem):
-    mask, sh = MASK, SH
-    push, pop = heappush, heappop
-    dist[src] = 0
-    h = [src]
-    while h:
-        k = pop(h)
-        u = k & mask
-        d = k >> sh
-        if d != dist[u]:
-            continue
-        if mark[u]:
-            rem -= 1
-            if rem == 0:
-                return
-        for e in adj[u]:
-            nk = k + e
-            v = nk & mask
-            nd = nk >> sh
-            if nd < dist[v]:
-                dist[v] = nd
-                push(h, nk)
-
-def run_dial(adj, dist, tappend, src, mark, rem, buckets, apps, bmask):
-    mask, sh = MASK, SH
-    inf = INF
-    dist[src] = 0
-    if tappend is not None:
-        tappend(src)
-    apps[0](src)
-    queued = 1
-    cur = 0
-    while queued:
-        b = buckets[cur & bmask]
-        if b:
-            pop = b.pop
-            while b:
-                u = pop()
-                queued -= 1
-                if dist[u] != cur:
-                    continue
-                if mark[u]:
-                    rem -= 1
-                    if rem == 0:
-                        return
-                for e in adj[u]:
-                    v = e & mask
-                    nd = cur + (e >> sh)
-                    dv = dist[v]
-                    if nd < dv:
-                        dist[v] = nd
-                        apps[nd & bmask](v)
-                        queued += 1
-                        if dv == inf and tappend is not None:
-                            tappend(v)
-        cur += 1
-
-def run_bidir(adj, radj, dist_f, dist_b, touch_f, touch_b, s, t, budget):
-    if s == t:
-        return 0
-    mask, sh = MASK, SH
-    inf = INF
-    push, pop = heappush, heappop
-    dist_f[s] = 0
-    touch_f.append(s)
-    dist_b[t] = 0
-    touch_b.append(t)
-    hf = [s]
-    hb = [t]
-    mu = inf
-    pops = 0
-
-    def expand(h, adjx, distx, disty, touchx):
-        nonlocal mu
-        k = pop(h)
-        u = k & mask
-        d = k >> sh
-        dy = disty[u]
-        if dy != inf and d + dy < mu:
-            mu = d + dy
-        for e in adjx[u]:
-            nk = k + e
-            v = nk & mask
-            nd = nk >> sh
-            dv = distx[v]
-            if nd < dv:
-                if dv == inf:
-                    touchx.append(v)
-                distx[v] = nd
-                push(h, nk)
-                dy = disty[v]
-                if dy != inf and nd + dy < mu:
-                    mu = nd + dy
-
-    while hf and hb:
-        while hf and (hf[0] >> sh) != dist_f[hf[0] & mask]:
-            pop(hf)
-        while hb and (hb[0] >> sh) != dist_b[hb[0] & mask]:
-            pop(hb)
-        if not hf or not hb:
-            break
-        if (hf[0] >> sh) + (hb[0] >> sh) >= mu:
-            break
-        pops += 1
-        if pops > budget:
-            return -2
-        if hf[0] <= hb[0]:
-            expand(hf, adj, dist_f, dist_b, touch_f)
-        else:
-            expand(hb, radj, dist_b, dist_f, touch_b)
-    return mu if mu != inf else -1
+    try:
+        from _json import make_scanner
+        class C:
+            pass
+        c = C()
+        c.object_hook = None
+        c.object_pairs_hook = None
+        c.parse_int = int
+        c.parse_float = float
+        c.parse_constant = None
+        c.memo = {}
+        c.strict = True
+        scan = make_scanner(c)
+        t = data.translate(_TAB)
+        # trailing separator becomes ",0]": one phantom tail int, ignored
+        # because every slice below is bounded by the header counts
+        return scan('[' + t.decode() + '0]', 0)[0]
+    except Exception:
+        return list(map(int, data.split()))
 
 def main():
-    sh = SH
-    mask = MASK
-    name = os.listdir("/input")[0]
-    with open("/input/" + name, "rb") as fh:
-        data = fh.read()
-    nums = parse_nums(data)
-    n = nums[0]
-    m = nums[1]
-    e_end = 3 + 3 * m
-
-    qp = [(s << sh) | t for s, t in zip(nums[e_end::2], nums[e_end + 1::2])]
-    pair_ans = {}
-    if m == 0:
-        for p in dict.fromkeys(qp):
-            pair_ans[p] = "0" if (p >> sh) == (p & mask) else "-1"
-        write_out(name, qp, pair_ans)
-        return
-
-    groups = {}
-    gget = groups.get
-    for p in dict.fromkeys(qp):
-        s = p >> sh
-        lst = gget(s)
-        if lst is None:
-            groups[s] = [p & mask]
-        else:
-            lst.append(p & mask)
-    nsrc = len(groups)
-    fresh = nsrc <= 8
-
-    us = nums[3:e_end:3]
-    vs = nums[4:e_end:3]
-    ws = nums[5:e_end:3]
-    cmax = max(ws)
-    dial_mode = cmax <= 256
-    adj = [[] for _ in range(n)]
-    elim = None
-    head_of = None
-    pref = None
-    buckets = None
-    apps = None
-    bmask = 0
-    if dial_mode:
-        for u, v, w in zip(us, vs, ws):
-            adj[u].append((w << sh) | v)
-        size = 128
-        while size <= cmax:
-            size <<= 1
-        bmask = size - 1
-        buckets = [[] for _ in range(size)]
-        apps = [b.append for b in buckets]
-    elif nsrc >= 50:
-        for u, v, w in zip(us, vs, ws):
-            adj[u].append((w << sh) + v - u)
+    names = []
+    try:
+        names = [n for n in os.listdir('/input') if not n.startswith('.')]
+    except Exception:
+        names = []
+    outname = None
+    if names:
+        name = names[0]
+        for n in names:
+            if n.endswith('.in'):
+                name = n
+                break
+        with open('/input/' + name, 'rb') as f:
+            data = f.read()
+        outname = name[:-3] + '.out' if name.endswith('.in') else name + '.out'
     else:
-        indeg = [0] * n
-        for v in vs:
-            indeg[v] += 1
-        srcmark = bytearray(n)
-        for s in groups:
-            srcmark[s] = 1
-        flags = bytearray(n)
-        n_elim = 0
-        for x in range(n):
-            if indeg[x] == 1 and not srcmark[x]:
-                flags[x] = 1
-                n_elim += 1
-        if n_elim >= 1000 and n_elim * 2 >= n and nsrc <= 8:
-            elim = flags
-            head_of = [-1] * n
-            pref = [0] * n
-            eadj = [[] for _ in range(n)]
-            starts = []
-            for u, v, w in zip(us, vs, ws):
-                if flags[u]:
-                    eadj[u].append((v, w))
-                elif flags[v]:
-                    starts.append((u, v, w))
-                else:
-                    adj[u].append((w << sh) + v - u)
-            for u, v, w in starts:
-                stack = [(v, w)]
-                while stack:
-                    cur, cum = stack.pop()
-                    head_of[cur] = u
-                    pref[cur] = cum
-                    for nv, nw in eadj[cur]:
-                        if flags[nv]:
-                            stack.append((nv, cum + nw))
-                        else:
-                            adj[u].append(((cum + nw) << sh) + nv - u)
+        data = sys.stdin.buffer.read()
+    if not data:
+        return
+    ints = parse(data)
+    N, M, Q = ints[0], ints[1], ints[2]
+    base = 3 + 3 * M
+    edges = ints[3:base]
+    ew = ints[5:base:3]
+    S = (N - 1).bit_length() if N > 1 else 1
+    if S < 1:
+        S = 1
+    MASK = (1 << S) - 1
+    INFKEY = INF << S
+    _qit = iter(ints[base:base + 2 * Q])
+    qp = [(s << S) | t for s, t in zip(_qit, _qit)]
+    ans = dict.fromkeys(qp, '-1')
+    g2 = {}
+    for k in ans:
+        s = k >> S
+        t = k & MASK
+        if s == t:
+            ans[k] = '0'
         else:
-            for u, v, w in zip(us, vs, ws):
-                adj[u].append((w << sh) + v - u)
-
-    if nsrc < 50:
-        for u in [x for x, lst in enumerate(adj) if len(lst) > 64]:
-            lst = adj[u]
-            best = {}
-            if dial_mode:
-                for e in lst:
-                    v = e & mask
-                    old = best.get(v)
-                    if old is None or e < old:
-                        best[v] = e
+            hd = g2.get(s)
+            if hd is None:
+                g2[s] = {t: k}
             else:
-                for e in lst:
-                    v = (e + u) & mask
-                    old = best.get(v)
-                    if old is None or e < old:
-                        best[v] = e
-            adj[u] = list(best.values())
-
+                hd[t] = k
+    cmax = max(ew) if M else 0
+    use_dial = cmax <= 256
+    nsrc = len(g2)
+    bidir_ok = (not use_dial) and nsrc <= 16 and N >= 1000 and M > 0 \
+        and any(len(hd) <= 8 for hd in g2.values())
+    adj = [[] for _ in range(N)]
+    indeg = [0] * N
+    apps = [a.append for a in adj]
     radj = None
-    dist_b = None
-    dist = [INF] * n
-    epoch = [0] * n
-    ep = 0
-    push, pop = heappush, heappop
-    mark = bytearray(n)
+    need_indeg = nsrc < 50
+    if use_dial:
+        if need_indeg:
+            _eit = iter(edges)
+            for u, v, w in zip(_eit, _eit, _eit):
+                apps[u]((w << S) | v)
+                indeg[v] += 1
+        else:
+            _eit = iter(edges)
+            for u, v, w in zip(_eit, _eit, _eit):
+                apps[u]((w << S) | v)
+    elif bidir_ok:
+        radj = [[] for _ in range(N)]
+        rapps = [a.append for a in radj]
+        _eit = iter(edges)
+        for u, v, w in zip(_eit, _eit, _eit):
+            apps[u]((w << S) + v - u)
+            rapps[v]((w << S) + u - v)
+            indeg[v] += 1
+    elif need_indeg:
+        _eit = iter(edges)
+        for u, v, w in zip(_eit, _eit, _eit):
+            apps[u]((w << S) + v - u)
+            indeg[v] += 1
+    else:
+        _eit = iter(edges)
+        for u, v, w in zip(_eit, _eit, _eit):
+            apps[u]((w << S) + v - u)
+    mark = bytearray(N)
+    push = heappush
+    pop = heappop
+    fresh = nsrc <= 16
+    distk = [INFKEY] * N
     touched = []
+    epoch = [0] * N
+    epoch_cur = [0]
 
-    for s, targets in groups.items():
-        base_p = s << sh
-        if (
-            not dial_mode
-            and elim is None
-            and nsrc <= 8
-            and len(targets) <= 8
-            and n >= 500
-        ):
-            if radj is None:
-                radj = [[] for _ in range(n)]
-                for u, v, w in zip(us, vs, ws):
-                    radj[v].append((w << sh) + u - v)
-                for u in [x for x, lst in enumerate(radj) if len(lst) > 64]:
-                    lst = radj[u]
-                    best = {}
-                    for e in lst:
-                        v = (e + u) & mask
-                        old = best.get(v)
-                        if old is None or e < old:
-                            best[v] = e
-                    radj[u] = list(best.values())
-                dist_b = [INF] * n
-            touch_b = []
-            aborted = False
-            for t in targets:
-                r = run_bidir(adj, radj, dist, dist_b, touched, touch_b, s, t, n + 64)
-                for v in touched:
-                    dist[v] = INF
-                touched.clear()
-                for v in touch_b:
-                    dist_b[v] = INF
-                touch_b.clear()
-                if r == -2:
-                    aborted = True
-                    break
-                pair_ans[base_p | t] = str(r) if r >= 0 else "-1"
-            if not aborted:
-                continue
-        for t in targets:
-            mark[t] = 1
-        rem = len(targets)
-        if mark[s]:
-            rem -= 1
-            mark[s] = 0
+    def heap_plain(s, heads, S=S, MASK=MASK, INFKEY=INFKEY, push=push, pop=pop,
+                   mark=mark, ans=ans, adj=adj, distk=distk, _str=str,
+                   epoch=epoch, epoch_cur=epoch_cur, fresh=fresh, N=N):
+        rem = len(heads)
+        for h in heads:
+            mark[h] = 1
         if fresh:
-            dist = [INF] * n
-        else:
-            touched.append(s)
-        dist[s] = 0
-        if elim is not None:
-            eff = []
-            for t in targets:
-                if elim[t]:
-                    h = head_of[t]
-                    if h >= 0 and not mark[h]:
-                        mark[h] = 1
-                        eff.append(h)
-                else:
-                    eff.append(t)
-            rem = len(eff)
-            if mark[s]:
-                rem -= 1
-                mark[s] = 0
-            if rem > 0:
-                run_heap_fresh(adj, dist, s, mark, rem)
-            for t in targets:
-                if t == s:
-                    pair_ans[base_p | t] = "0"
-                elif elim[t]:
-                    h = head_of[t]
-                    if h < 0 or dist[h] == INF:
-                        pair_ans[base_p | t] = "-1"
-                    else:
-                        pair_ans[base_p | t] = str(dist[h] + pref[t])
-                else:
-                    pair_ans[base_p | t] = str(dist[t]) if dist[t] != INF else "-1"
-                mark[t] = 0
-            for h in eff:
+            dk = [INFKEY] * N
+            dk[s] = s
+            heap = [s]
+            while True:
+                try:
+                    key = pop(heap)
+                except IndexError:
+                    break
+                v = key & MASK
+                if key != dk[v]:
+                    continue
+                if mark[v]:
+                    mark[v] = 0
+                    rem -= 1
+                    if rem == 0:
+                        break
+                for e in adj[v]:
+                    nk = key + e
+                    to = nk & MASK
+                    if nk < dk[to]:
+                        dk[to] = nk
+                        push(heap, nk)
+            for h, k in heads.items():
                 mark[h] = 0
-        elif dial_mode:
-            if rem > 0:
-                run_dial(
-                    adj,
-                    dist,
-                    None if fresh else touched.append,
-                    s,
-                    mark,
-                    rem,
-                    buckets,
-                    apps,
-                    bmask,
-                )
-                for b in buckets:
-                    if b:
-                        b.clear()
-            for t in targets:
-                pair_ans[base_p | t] = str(dist[t]) if dist[t] != INF else "-1"
-                mark[t] = 0
-        elif fresh:
-            if rem > 0:
-                run_heap_fresh(adj, dist, s, mark, rem)
-            for t in targets:
-                pair_ans[base_p | t] = str(dist[t]) if dist[t] != INF else "-1"
-                mark[t] = 0
-        else:
-            ep += 1
-            epoch[s] = ep
-            if rem > 0:
-                h = [s]
-                while h:
-                    k = pop(h)
-                    u = k & mask
-                    d = k >> sh
-                    if d != dist[u]:
+                d = dk[h]
+                if d != INFKEY:
+                    ans[k] = _str(d >> S)
+            return
+        dk = distk
+        ep = epoch
+        cur = epoch_cur[0] + 1
+        epoch_cur[0] = cur
+        ep[s] = cur
+        dk[s] = s
+        heap = [s]
+        while True:
+            try:
+                key = pop(heap)
+            except IndexError:
+                break
+            v = key & MASK
+            if key != dk[v]:
+                continue
+            if mark[v]:
+                mark[v] = 0
+                rem -= 1
+                if rem == 0:
+                    break
+            for e in adj[v]:
+                nk = key + e
+                to = nk & MASK
+                if ep[to] != cur:
+                    ep[to] = cur
+                    dk[to] = nk
+                    push(heap, nk)
+                elif nk < dk[to]:
+                    dk[to] = nk
+                    push(heap, nk)
+        for h, k in heads.items():
+            mark[h] = 0
+            if ep[h] == cur:
+                ans[k] = _str(dk[h] >> S)
+
+    def heap_cascade(s, heads, S=S, MASK=MASK, INFKEY=INFKEY, push=push, pop=pop,
+                     mark=mark, ans=ans, adj=adj, _str=str, N=N,
+                     indeg=indeg):
+        dk = [INFKEY] * N
+        rem = len(heads)
+        for h in heads:
+            mark[h] = 1
+        dk[s] = s
+        heap = [s]
+        pend = -1
+        stack = []
+        while rem:
+            if pend >= 0 and (not heap or pend <= heap[0]):
+                key = pend
+                pend = -1
+            elif heap:
+                key = pop(heap)
+                if key != dk[key & MASK]:
+                    continue
+            else:
+                break
+            stack.append(key)
+            while stack:
+                k = stack.pop()
+                x = k & MASK
+                if mark[x]:
+                    mark[x] = 0
+                    rem -= 1
+                    if rem == 0:
+                        break
+                for e in adj[x]:
+                    nk = k + e
+                    to = nk & MASK
+                    if nk < dk[to]:
+                        dk[to] = nk
+                        if indeg[to] == 1:
+                            stack.append(nk)
+                        elif pend < 0:
+                            pend = nk
+                        elif nk < pend:
+                            push(heap, pend)
+                            pend = nk
+                        else:
+                            push(heap, nk)
+        for h, k in heads.items():
+            mark[h] = 0
+            d = dk[h]
+            if d != INFKEY:
+                ans[k] = _str(d >> S)
+
+    if use_dial:
+        dial_casc = need_indeg and indeg.count(1) * 10 >= N * 3
+        bsize = 128
+        limit = 2 * cmax if dial_casc else cmax
+        while bsize <= limit:
+            bsize <<= 1
+        SM1 = bsize - 1
+        buckets = [[] for _ in range(bsize)]
+        done_shared = bytearray(N)
+        dist_shared = [INF] * N
+
+        def dial_run(s, heads, S=S, MASK=MASK, INF=INF, mark=mark,
+                     ans=ans, adj=adj, indeg=indeg, buckets=buckets, _str=str,
+                     SM1=SM1, cmax=cmax, fresh=fresh, N=N,
+                     dist_shared=dist_shared, done_shared=done_shared,
+                     epoch=epoch, epoch_cur=epoch_cur, casc=dial_casc):
+            if fresh:
+                dist = [INF] * N
+                done = bytearray(N)
+                ep = None
+                cur = 0
+            else:
+                dist = dist_shared
+                done = done_shared
+                ep = epoch
+                cur = epoch_cur[0] + 1
+                epoch_cur[0] = cur
+            rem = len(heads)
+            for h in heads:
+                mark[h] = 1
+            dist[s] = 0
+            if ep is not None:
+                ep[s] = cur
+                done[s] = 0
+            buckets[0].append(s)
+            dmax = 0
+            d = 0
+            stack = []
+            while rem and d <= dmax:
+                b = buckets[d & SM1]
+                if not b:
+                    d += 1
+                    continue
+                bpop = b.pop
+                while True:
+                    try:
+                        v = bpop()
+                    except IndexError:
+                        break
+                    if done[v]:
                         continue
-                    if mark[u]:
+                    done[v] = 1
+                    if mark[v]:
+                        mark[v] = 0
                         rem -= 1
                         if rem == 0:
                             break
-                    for e in adj[u]:
-                        nk = k + e
-                        v = nk & mask
-                        nd = nk >> sh
-                        if epoch[v] != ep:
-                            epoch[v] = ep
-                            dist[v] = nd
-                            push(h, nk)
-                        elif nd < dist[v]:
-                            dist[v] = nd
-                            push(h, nk)
-            for t in targets:
-                pair_ans[base_p | t] = str(dist[t]) if epoch[t] == ep else "-1"
-                mark[t] = 0
-        if not fresh:
-            for v in touched:
-                dist[v] = INF
-            touched.clear()
+                    dx = dist[v]
+                    if ep is None:
+                        for e in adj[v]:
+                            to = e & MASK
+                            nd = dx + (e >> S)
+                            if nd < dist[to]:
+                                dist[to] = nd
+                                if casc and indeg[to] == 1 and nd - d <= cmax:
+                                    stack.append(to)
+                                else:
+                                    buckets[nd & SM1].append(to)
+                                    if nd > dmax:
+                                        dmax = nd
+                    else:
+                        for e in adj[v]:
+                            to = e & MASK
+                            nd = dx + (e >> S)
+                            if ep[to] != cur:
+                                ep[to] = cur
+                                done[to] = 0
+                                dist[to] = nd
+                                if casc and indeg[to] == 1 and nd - d <= cmax:
+                                    stack.append(to)
+                                else:
+                                    buckets[nd & SM1].append(to)
+                                    if nd > dmax:
+                                        dmax = nd
+                            elif nd < dist[to]:
+                                dist[to] = nd
+                                if casc and indeg[to] == 1 and nd - d <= cmax:
+                                    stack.append(to)
+                                else:
+                                    buckets[nd & SM1].append(to)
+                                    if nd > dmax:
+                                        dmax = nd
+                    while stack:
+                        x = stack.pop()
+                        if done[x]:
+                            continue
+                        done[x] = 1
+                        dx = dist[x]
+                        if mark[x]:
+                            mark[x] = 0
+                            rem -= 1
+                            if rem == 0:
+                                break
+                        if ep is None:
+                            for e in adj[x]:
+                                to = e & MASK
+                                nd = dx + (e >> S)
+                                if nd < dist[to]:
+                                    dist[to] = nd
+                                    if casc and indeg[to] == 1 and nd - d <= cmax:
+                                        stack.append(to)
+                                    else:
+                                        buckets[nd & SM1].append(to)
+                                        if nd > dmax:
+                                            dmax = nd
+                        else:
+                            for e in adj[x]:
+                                to = e & MASK
+                                nd = dx + (e >> S)
+                                if ep[to] != cur:
+                                    ep[to] = cur
+                                    done[to] = 0
+                                    dist[to] = nd
+                                    if casc and indeg[to] == 1 and nd - d <= cmax:
+                                        stack.append(to)
+                                    else:
+                                        buckets[nd & SM1].append(to)
+                                        if nd > dmax:
+                                            dmax = nd
+                                elif nd < dist[to]:
+                                    dist[to] = nd
+                                    if casc and indeg[to] == 1 and nd - d <= cmax:
+                                        stack.append(to)
+                                    else:
+                                        buckets[nd & SM1].append(to)
+                                        if nd > dmax:
+                                            dmax = nd
+                d += 1
+            for h, k in heads.items():
+                mark[h] = 0
+                if ep is not None:
+                    if ep[h] == cur:
+                        ans[k] = _str(dist[h])
+                else:
+                    dd = dist[h]
+                    if dd != INF:
+                        ans[k] = _str(dd)
+            for b in buckets:
+                if b:
+                    b.clear()
 
-    write_out(name, qp, pair_ans)
+    # bidirectional for few-source few-target heap cases
+    distkB = [INFKEY] * N if bidir_ok else None
+    touchedB = []
 
-def write_out(name, qp, pair_ans):
-    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-    with open("/output/" + out_name, "w") as fh:
-        fh.write("\n".join(map(pair_ans.__getitem__, qp)))
-        fh.write("\n")
+    def bidir(s, t, S=S, MASK=MASK, INFKEY=INFKEY, INF=INF, push=push, pop=pop,
+              adj=adj, radj=radj, distk=distk, distkB=distkB,
+              touched=touched, touchedB=touchedB, N=N):
+        dk = distk
+        dkB = distkB
+        tc = touched
+        tcB = touchedB
+        dk[s] = s
+        tc.append(s)
+        dkB[t] = t
+        tcB.append(t)
+        hF = [s]
+        hB = [t]
+        mu = INF
+        pops = 0
+        budget = N + 64
+        adjL = adj
+        radjL = radj
+        aborted = False
+        while hF and hB:
+            topF = hF[0] >> S
+            topB = hB[0] >> S
+            if topF + topB >= mu:
+                break
+            pops += 1
+            if pops > budget:
+                aborted = True
+                break
+            if topF <= topB:
+                key = pop(hF)
+                v = key & MASK
+                if key != dk[v]:
+                    continue
+                dbk = dkB[v]
+                if dbk != INFKEY:
+                    cand = (key >> S) + (dbk >> S)
+                    if cand < mu:
+                        mu = cand
+                for e in adjL[v]:
+                    nk = key + e
+                    to = nk & MASK
+                    if nk < dk[to]:
+                        if dk[to] == INFKEY:
+                            tc.append(to)
+                        dk[to] = nk
+                        push(hF, nk)
+                        dbk = dkB[to]
+                        if dbk != INFKEY:
+                            cand = (nk >> S) + (dbk >> S)
+                            if cand < mu:
+                                mu = cand
+            else:
+                key = pop(hB)
+                v = key & MASK
+                if key != dkB[v]:
+                    continue
+                dfk = dk[v]
+                if dfk != INFKEY:
+                    cand = (key >> S) + (dfk >> S)
+                    if cand < mu:
+                        mu = cand
+                for e in radjL[v]:
+                    nk = key + e
+                    to = nk & MASK
+                    if nk < dkB[to]:
+                        if dkB[to] == INFKEY:
+                            tcB.append(to)
+                        dkB[to] = nk
+                        push(hB, nk)
+                        dfk = dk[to]
+                        if dfk != INFKEY:
+                            cand = (nk >> S) + (dfk >> S)
+                            if cand < mu:
+                                mu = cand
+        for v in tc:
+            dk[v] = INFKEY
+        tc.clear()
+        for v in tcB:
+            dkB[v] = INFKEY
+        tcB.clear()
+        if aborted:
+            return None
+        return mu
 
+    if M == 0:
+        pass
+    elif use_dial:
+        for s, heads in g2.items():
+            dial_run(s, heads)
+    else:
+        frac1 = indeg.count(1) / N if (N and need_indeg) else 0.0
+        if frac1 >= 0.55 and fresh:
+            heap_run = heap_cascade
+        else:
+            heap_run = heap_plain
+        for s, heads in g2.items():
+            if bidir_ok and len(heads) <= 8:
+                fell_back = False
+                for h, k in heads.items():
+                    d = bidir(s, h)
+                    if d is None:
+                        fell_back = True
+                        break
+                    if d != INF:
+                        ans[k] = str(d)
+                if fell_back:
+                    heap_run(s, heads)
+            else:
+                heap_run(s, heads)
+    out = '\n'.join(map(ans.__getitem__, qp))
+    if Q:
+        out += '\n'
+    if outname:
+        try:
+            with open('/output/' + outname, 'w') as f:
+                f.write(out)
+        except OSError:
+            os.makedirs('/output', exist_ok=True)
+            with open('/output/' + outname, 'w') as f:
+                f.write(out)
+    else:
+        sys.stdout.write(out)
+        sys.stdout.flush()
 
-if __name__ == "__main__":
-    main()
+main()
+os._exit(0)
